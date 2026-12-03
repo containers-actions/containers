@@ -4,7 +4,6 @@ module.exports = (scripts) => {
   const fetch = scripts.fetch ?? globalThis.fetch;
   const { PassThrough } = require('stream');
   const fs = require('fs');
-  const semver = require('semver');
   const yaml = require('js-yaml');
   const actions = {
     const: { PACKAGE_DIR: 'packages' },
@@ -43,7 +42,7 @@ module.exports = (scripts) => {
       core.info(`┗${'━'.repeat(width - 2)}┛`);
     },
     getDockerfileEnvVersion: (key, content) => {
-      const regex = new RegExp(`(${key})="?(?<version>v?[\\d\\w.+-:]+)"?`, 'gm');
+      const regex = new RegExp(`(${key})="?(?<version>v?[\\w.+:~-]+)"?`, 'gm');
       const match = regex.exec(content);
       if (match == null) {
         throw new Error(`Dockerfile 中未找到变量 ${key}`);
@@ -328,13 +327,12 @@ module.exports = (scripts) => {
     /**
      *
      * @param {*} package
-     * @param {*} latestVersion
+     * @param {string} latestVersion 已归一化的版本号，直接用于分支名、提交信息和 PR 标题
      * @param {{[path: string]: [content: string]}} uploads 上传的文件信息, 其中path为相对当前包的文件路径, content为base64的文件内容
      */
     updateFileAndCreatePullRequest: async (package, latestVersion, uploads) => {
-      const newLatestVersion = semver.clean(latestVersion, { loose: true });
-      const newBranch = `${package}/${newLatestVersion}`;
-      return await actions.autoPullRequest(newBranch, package, newLatestVersion, async () => {
+      const newBranch = `${package}/${latestVersion}`;
+      return await actions.autoPullRequest(newBranch, package, latestVersion, async () => {
         return await actions.updateFiles(
           newBranch,
           // https://docs.github.com/zh/rest/git/trees?apiVersion=2022-11-28#create-a-tree
@@ -344,7 +342,7 @@ module.exports = (scripts) => {
             type: 'blob',
             content: uploads[x],
           })),
-          `build: Update ${package} version to ${newLatestVersion}`
+          `build: Update ${package} version to ${latestVersion}`
         );
       });
     },
@@ -360,10 +358,8 @@ module.exports = (scripts) => {
       throw new Error(`查询 Debian 包 ${packageName} 候选版本失败: exitCode=${result.exitCode}`);
     },
     debianPackageVersionClean: (version) => {
-      let cleanedVersion = version;
-      cleanedVersion = cleanedVersion.slice(cleanedVersion.indexOf(':') + 1);
-      cleanedVersion = cleanedVersion.replace('+', '-');
-      return cleanedVersion;
+      // 去 epoch，再把 Docker tag 和 git 分支名不允许的字符替换为 -
+      return version.slice(version.indexOf(':') + 1).replace(/[^a-zA-Z0-9._-]/g, '-');
     },
     // ============================== Task Factory ==============================
     /**
@@ -378,10 +374,11 @@ module.exports = (scripts) => {
         const currentVersion = runtime.getDockerfileEnvVersion(envKey, dockerfile);
         const latestVersion = await runtime.getLatestReleaseTagName({ owner, repo });
         if (semver.lt(currentVersion, latestVersion)) {
+          const cleanedVersion = semver.clean(latestVersion, { loose: true });
           dockerfile = runtime.replaceVariable(envKey, latestVersion, dockerfile);
-          const created = await runtime.updateFileAndCreatePullRequest(package, latestVersion, {
+          const created = await runtime.updateFileAndCreatePullRequest(package, cleanedVersion, {
             Dockerfile: dockerfile,
-            'tags.yml': runtime.dumpImageTags([semver.clean(latestVersion, { loose: true }), 'latest']),
+            'tags.yml': runtime.dumpImageTags([cleanedVersion, 'latest']),
           });
           return created ? latestVersion : null;
         }
@@ -395,7 +392,6 @@ module.exports = (scripts) => {
      */
     debianPackageTask: ({ packageName, envKey, debianVersion }) => {
       return async ({ constants: { package }, scripts, runtime }) => {
-        const semver = scripts.require('semver');
         const latestVersion = await runtime.latestDebianPackageVersion(packageName || package, debianVersion);
         let dockerfile = runtime.readDockerfile(package);
         const currentVersion = runtime.getDockerfileEnvVersion(envKey, dockerfile);
@@ -404,7 +400,7 @@ module.exports = (scripts) => {
           const cleanedVersion = runtime.debianPackageVersionClean(latestVersion);
           const created = await runtime.updateFileAndCreatePullRequest(package, cleanedVersion, {
             Dockerfile: dockerfile,
-            'tags.yml': runtime.dumpImageTags([semver.clean(cleanedVersion, { loose: true }), 'latest']),
+            'tags.yml': runtime.dumpImageTags([cleanedVersion, 'latest']),
           });
           return created ? latestVersion : null;
         }
